@@ -1,0 +1,21 @@
+{
+  "manifest_version": 2,
+  "name": "Firefox Tab Bridge",
+  "version": "1.0",
+  "description": "Native messaging bridge for Firefox tab context",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "activeTab"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ff-tabs@local",
+      "strict_min_version": "91.0"
+    }
+  }
+}

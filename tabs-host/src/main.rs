@@ -1,0 +1,161 @@
+//! Native messaging host for Firefox tabs.
+//!
+//! Bridges Firefox extension with local apps via TCP.
+//! - Browser extension: stdin/stdout (native messaging protocol)
+//! - Local apps: TCP socket on 127.0.0.1:19876
+
+use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use serde::{Deserialize, Serialize};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct BrowserTab {
+    id: i64,
+    #[serde(rename = "windowId")]
+    window_id: i64,
+    title: String,
+    url: String,
+    #[serde(rename = "favIconUrl", default)]
+    fav_icon_url: String,
+    #[serde(rename = "windowBounds")]
+    window_bounds: Option<WindowBounds>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WindowBounds {
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type")]
+enum ExtensionMessage {
+    #[serde(rename = "tabs")]
+    Tabs { data: Vec<BrowserTab> },
+    #[serde(rename = "switched")]
+    Switched {
+        #[serde(rename = "windowBounds")]
+        window_bounds: WindowBounds,
+    },
+    #[serde(rename = "ok")]
+    Ok,
+    #[serde(rename = "error")]
+    Error { message: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AppCommand {
+    action: String,
+    #[serde(rename = "tabId", skip_serializing_if = "Option::is_none")]
+    tab_id: Option<i64>,
+    #[serde(rename = "windowId", skip_serializing_if = "Option::is_none")]
+    window_id: Option<i64>,
+}
+
+// Read a native messaging message from stdin
+fn read_message<R: Read>(reader: &mut R) -> io::Result<String> {
+    let len = reader.read_u32::<LittleEndian>()?;
+    let mut buf = vec![0u8; len as usize];
+    reader.read_exact(&mut buf)?;
+    String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+// Write a native messaging message to stdout
+fn write_message<W: Write>(writer: &mut W, msg: &str) -> io::Result<()> {
+    let bytes = msg.as_bytes();
+    writer.write_u32::<LittleEndian>(bytes.len() as u32)?;
+    writer.write_all(bytes)?;
+    writer.flush()
+}
+
+// Send command to browser extension
+fn send_to_extension(cmd: &AppCommand) {
+    let json = serde_json::to_string(cmd).unwrap();
+    let mut stdout = io::stdout().lock();
+    let _ = write_message(&mut stdout, &json);
+}
+
+fn main() {
+    // Shared state for latest tabs
+    let tabs: Arc<Mutex<Vec<BrowserTab>>> = Arc::new(Mutex::new(Vec::new()));
+    let tabs_for_tcp = tabs.clone();
+
+    // Start TCP server for local app communication
+    let listener = TcpListener::bind("127.0.0.1:19876").expect("Failed to bind TCP");
+
+    // Handle TCP connections
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let tabs = tabs_for_tcp.clone();
+            thread::spawn(move || handle_connection(stream, tabs));
+        }
+    });
+
+    // Request initial tabs
+    send_to_extension(&AppCommand {
+        action: "get_tabs".to_string(),
+        tab_id: None,
+        window_id: None,
+    });
+
+    // Read messages from extension (via stdin)
+    let mut stdin = io::stdin().lock();
+    loop {
+        match read_message(&mut stdin) {
+            Ok(msg) => {
+                if let Ok(ext_msg) = serde_json::from_str::<ExtensionMessage>(&msg) {
+                    match ext_msg {
+                        ExtensionMessage::Tabs { data } => {
+                            let mut t = tabs.lock().unwrap();
+                            *t = data;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
+
+fn handle_connection(mut stream: TcpStream, tabs: Arc<Mutex<Vec<BrowserTab>>>) {
+    let mut buf = [0u8; 4096];
+
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let msg = String::from_utf8_lossy(&buf[..n]);
+                if let Ok(cmd) = serde_json::from_str::<AppCommand>(&msg) {
+                    match cmd.action.as_str() {
+                        "get_tabs" => {
+                            // Return cached tabs
+                            let t = tabs.lock().unwrap();
+                            let response = serde_json::to_string(&*t).unwrap();
+                            let _ = stream.write_all(response.as_bytes());
+
+                            // Also request fresh tabs from extension
+                            send_to_extension(&AppCommand {
+                                action: "get_tabs".to_string(),
+                                tab_id: None,
+                                window_id: None,
+                            });
+                        }
+                        "switch_tab" => {
+                            // Forward to extension
+                            send_to_extension(&cmd);
+                            let _ = stream.write_all(b"{\"status\":\"ok\"}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Err(_) => break,
+        }
+    }
+}
