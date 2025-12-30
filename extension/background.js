@@ -16,22 +16,12 @@ function connect() {
 
     if (msg.action === "get_tabs") {
       const tabs = await browser.tabs.query({});
-      const allWindows = await browser.windows.getAll();
-
-      const windowBounds = {};
-      for (const win of allWindows) {
-        windowBounds[win.id] = { left: win.left, top: win.top, width: win.width, height: win.height };
-      }
-
       const simplified = tabs.map(t => ({
         id: t.id,
         windowId: t.windowId,
         title: t.title || "",
-        url: t.url || "",
-	      favIconUrl: t.favIconUrl || "",
-        windowBounds: windowBounds[t.windowId] || null
+        url: t.url || ""
       }));
-      console.log("[FFTH] Sending tabs:", simplified.length);
       port.postMessage({ type: "tabs", data: simplified });
     }
 

@@ -28,18 +28,6 @@ struct BrowserTab {
     window_id: i64,
     title: String,
     url: String,
-    #[serde(rename = "favIconUrl", default)]
-    fav_icon_url: String,
-    #[serde(rename = "windowBounds")]
-    window_bounds: Option<WindowBounds>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct WindowBounds {
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
