@@ -41,10 +41,10 @@ function connect() {
         await browser.tabs.update(msg.tabId, { active: true });
         await browser.windows.update(msg.windowId, { focused: true });
 
-        const win = await browser.windows.get(msg.windowId);
+        const tab = await browser.tabs.get(msg.tabId);
         port.postMessage({
           type: "switched",
-          windowBounds: { left: win.left, top: win.top, width: win.width, height: win.height }
+          tabTitle: tab.title || ""
         });
       } catch (err) {
         console.error("[FFTH] Switch error:", err);

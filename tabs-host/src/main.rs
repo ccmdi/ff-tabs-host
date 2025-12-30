@@ -10,6 +10,16 @@ use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
 use std::thread;
+#[cfg(windows)]
+use windows::Win32::{
+    Foundation::{BOOL, HWND, LPARAM, TRUE},
+    System::Threading::{AttachThreadInput, GetCurrentThreadId},
+    UI::WindowsAndMessaging::{
+        BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowTextW,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+        ShowWindow, SW_RESTORE,
+    },
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BrowserTab {
@@ -39,8 +49,8 @@ enum ExtensionMessage {
     Tabs { data: Vec<BrowserTab> },
     #[serde(rename = "switched")]
     Switched {
-        #[serde(rename = "windowBounds")]
-        window_bounds: WindowBounds,
+        #[serde(rename = "tabTitle")]
+        tab_title: String,
     },
     #[serde(rename = "ok")]
     Ok,
@@ -80,6 +90,91 @@ fn send_to_extension(cmd: &AppCommand) {
     let _ = write_message(&mut stdout, &json);
 }
 
+#[cfg(windows)]
+fn focus_firefox_window_by_title(target_title: &str) {
+    struct SearchData {
+        target_title: String,
+        found_hwnd: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let data = &mut *(lparam.0 as *mut SearchData);
+
+            if !IsWindowVisible(hwnd).as_bool() {
+                return TRUE;
+            }
+
+            // Just get window title directly
+            let mut title_buf = [0u16; 512];
+            let title_len = GetWindowTextW(hwnd, &mut title_buf);
+            if title_len > 0 {
+                let title = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+                // Check if it looks like a Firefox window and contains our title
+                if title.ends_with("Mozilla Firefox") || title.ends_with("Firefox") {
+                    if title.contains(&data.target_title) {
+                        data.found_hwnd = Some(hwnd);
+                        return BOOL(0); // Stop enumeration
+                    }
+                }
+            }
+            TRUE
+        }
+    }
+
+    unsafe {
+        let mut data = SearchData {
+            target_title: target_title.to_string(),
+            found_hwnd: None,
+        };
+
+        let _ = EnumWindows(
+            Some(enum_callback),
+            LPARAM(&mut data as *mut SearchData as isize),
+        );
+
+        if let Some(hwnd) = data.found_hwnd {
+            // Restore if minimized
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+
+            // Attach thread input for proper foreground activation
+            let foreground = GetForegroundWindow();
+            let fg_thread = GetWindowThreadProcessId(foreground, None);
+            let target_thread = GetWindowThreadProcessId(hwnd, None);
+            let current_thread = GetCurrentThreadId();
+
+            let attached_fg = if fg_thread != current_thread {
+                AttachThreadInput(current_thread, fg_thread, true).as_bool()
+            } else {
+                false
+            };
+
+            let attached_target = if target_thread != current_thread && target_thread != fg_thread {
+                AttachThreadInput(current_thread, target_thread, true).as_bool()
+            } else {
+                false
+            };
+
+            let _ = BringWindowToTop(hwnd);
+            let _ = SetForegroundWindow(hwnd);
+
+            if attached_fg {
+                let _ = AttachThreadInput(current_thread, fg_thread, false);
+            }
+            if attached_target {
+                let _ = AttachThreadInput(current_thread, target_thread, false);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn focus_firefox_window_by_title(_: &str) {
+    // No-op on non-Windows
+}
+
 fn main() {
     // Shared state for latest tabs
     let tabs: Arc<Mutex<Vec<BrowserTab>>> = Arc::new(Mutex::new(Vec::new()));
@@ -113,6 +208,9 @@ fn main() {
                         ExtensionMessage::Tabs { data } => {
                             let mut t = tabs.lock().unwrap();
                             *t = data;
+                        }
+                        ExtensionMessage::Switched { tab_title } => {
+                            focus_firefox_window_by_title(&tab_title);
                         }
                         _ => {}
                     }
